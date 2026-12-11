@@ -89,7 +89,13 @@ expect_status 204 "$status" "DELETE /api/pokemons/${id}"
 status=$(request GET "/api/pokemons/${id}")
 expect_status 404 "$status" "GET tras eliminar"
 
-# 4. Balanceo de carga entre réplicas
+# 4. Balanceo de carga entre réplicas (vía la cabecera X-Upstream-Addr de Nginx).
+#    En Kubernetes + Istio no hay Nginx: se usa EXPECTED_REPLICAS=0 y el balanceo
+#    se verifica con las métricas de Istio (scripts/k8s-deploy.sh).
+if (( EXPECTED_REPLICAS == 0 )); then
+  echo "Todos los smoke tests pasaron (balanceo verificado aparte)."
+  exit 0
+fi
 declare -A seen=()
 for _ in $(seq 1 20); do
   addr=$(curl -s -o /dev/null -D - "${BASE_URL}/actuator/health" \

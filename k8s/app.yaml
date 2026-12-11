@@ -1,0 +1,183 @@
+# =====================================================================
+# Microservicio pokemon-service en Kubernetes (producción simulada, EFT)
+#
+#   Deployment  -> 2 réplicas mínimo, actualización sin cortes (RollingUpdate)
+#   Service     -> balancea el tráfico entre las réplicas sanas
+#   HPA         -> autoescalado de 2 a 5 réplicas según el uso de CPU
+#   PDB         -> siempre queda al menos 1 réplica durante mantenimientos
+#
+# La imagen "pokemon-service:k8s" es la misma que el pipeline construyó,
+# escaneó y publicó (ghcr.io/...:sha-<commit>); el job la retaguea y la carga
+# en el clúster, así se despliega exactamente lo que se probó.
+# =====================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pokemon-app
+  namespace: pokemon
+  labels:
+    app: pokemon-app
+    app.kubernetes.io/name: pokemon-service
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  # Actualización sin cortes: primero levanta una réplica nueva y solo
+  # retira una antigua cuando la nueva está lista (readinessProbe)
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: pokemon-app
+  template:
+    metadata:
+      labels:
+        app: pokemon-app
+        version: v1
+      annotations:
+        # El sidecar de Istio arranca antes que la app (evita errores de conexión al iniciar)
+        proxy.istio.io/config: '{ "holdApplicationUntilProxyStarts": true }'
+    spec:
+      terminationGracePeriodSeconds: 30
+      # La app no usa la API de Kubernetes: no se monta el token de la cuenta de servicio
+      automountServiceAccountToken: false
+      # Reparte las réplicas entre los nodos de trabajo (alta disponibilidad)
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: pokemon-app
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001         # usuario "spring" creado en el Dockerfile
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pokemon-app
+          image: pokemon-service:k8s
+          imagePullPolicy: Never   # la imagen se carga en el clúster con "kind load"
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: DB_URL
+              value: jdbc:postgresql://postgres:5432/pokemon
+            - name: DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: pokemon-db
+                  key: username
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pokemon-db
+                  key: password
+            - name: DEPLOY_ENV
+              value: kubernetes
+            - name: LOG_LEVEL_APP
+              value: INFO
+            - name: LOG_LEVEL_SQL
+              value: INFO
+            # Pool acotado: 5 réplicas x 10 conexiones < max_connections (100) de Postgres
+            - name: SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE
+              value: "10"
+          # startupProbe: da hasta 3 minutos para que arranque Spring Boot
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 36
+          # livenessProbe: si la app se cuelga, Kubernetes reinicia el contenedor
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # readinessProbe: solo recibe tráfico cuando está lista (y la BD responde)
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+              ephemeral-storage: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pokemon-app
+  namespace: pokemon
+  labels:
+    app: pokemon-app
+spec:
+  selector:
+    app: pokemon-app
+  ports:
+    - name: http          # el prefijo "http" le indica a Istio el protocolo
+      port: 80
+      targetPort: http
+---
+# Autoescalado horizontal: si el uso promedio de CPU supera el 70 % de lo
+# solicitado (requests), Kubernetes agrega réplicas (hasta 5); cuando baja,
+# las retira de a poco (hasta 2). Requiere metrics-server en el clúster.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: pokemon-app
+  namespace: pokemon
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: pokemon-app
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120
+---
+# Durante mantenimientos (drenado de nodos) siempre queda al menos 1 réplica
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pokemon-app
+  namespace: pokemon
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: pokemon-app
