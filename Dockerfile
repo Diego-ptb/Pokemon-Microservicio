@@ -3,6 +3,7 @@
 # Dockerfile multi-stage para pokemon-service (Spring Boot 3 / Java 21)
 #
 #  Etapa 1 (build):   compila el JAR con Maven + JDK completo
+#  Etapa test:        ejecuta las pruebas unitarias en el contenedor (--target test)
 #  Etapa 2 (extract): separa el JAR en capas (dependencias / app)
 #  Etapa 3 (runtime): solo JRE Alpine + capas, usuario sin privilegios
 #
@@ -26,6 +27,15 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.m2 \
     mvn -B -q package -DskipTests \
  && cp target/*.jar application.jar
+
+# ---------- Etapa de pruebas (EFT: pruebas unitarias dentro del contenedor) ----------
+# No forma parte de la imagen final: el pipeline la ejecuta aparte con
+# "docker build --target test". Corre "mvn verify" dentro del contenedor de
+# compilación: pruebas JUnit + verificación de cobertura mínima (JaCoCo >= 80 %).
+# Si una prueba falla, el build falla y la imagen NO se publica (ni en GHCR ni en Docker Hub).
+FROM build AS test
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -ntp verify
 
 # ---------- Etapa 2: extracción en capas ----------
 FROM eclipse-temurin:21-jre-alpine AS extract

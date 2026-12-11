@@ -64,7 +64,9 @@ else
   falla "P4 Dockerfile" "La imagen final corre como root (falta USER sin privilegios)"
 fi
 
-if grep -E '^\s*FROM\s+' Dockerfile | awk '{print $2}' | grep -qE '(:latest$|^[^:@]+$)'; then
+# Las líneas "FROM <etapa> AS ..." que reutilizan una etapa anterior no son imágenes base
+ETAPAS=$(grep -oiE '^\s*FROM\s+\S+\s+AS\s+\S+' Dockerfile | awk '{print $NF}' | paste -sd '|' -)
+if grep -E '^\s*FROM\s+' Dockerfile | awk '{print $2}' | grep -vxE "${ETAPAS:-__ninguna__}" | grep -qE '(:latest$|^[^:@]+$)'; then
   falla "P5 Dockerfile" "Hay imágenes base sin versión fija o con :latest"
 else
   ok "P5 Dockerfile" "Todas las imágenes base tienen versión fija"
