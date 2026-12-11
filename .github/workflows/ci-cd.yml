@@ -73,7 +73,7 @@ jobs:
       # antes de desplegar (los recursos de Istio los valida istioctl en el job K8s)
       - name: Validar manifiestos de Kubernetes (kubeconform)
         run: |
-          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+          curl -fsSL --proto '=https' --tlsv1.2 https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
             | tar xz -C "$RUNNER_TEMP" kubeconform
           "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version 1.31.2 -ignore-missing-schemas \
             k8s/namespace.yaml k8s/postgres.yaml k8s/app.yaml k8s/istio.yaml
@@ -455,9 +455,9 @@ jobs:
 
       - name: Instalar kind e Istio
         run: |
-          curl -fsSLo "$RUNNER_TEMP/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
           sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
-          curl -fsSL "https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/istio-${ISTIO_VERSION}-linux-amd64.tar.gz" \
+          curl -fsSL --proto '=https' --tlsv1.2 "https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/istio-${ISTIO_VERSION}-linux-amd64.tar.gz" \
             | tar xz -C "$RUNNER_TEMP"
           echo "ISTIO_DIR=$RUNNER_TEMP/istio-${ISTIO_VERSION}" >> "$GITHUB_ENV"
           kind version
