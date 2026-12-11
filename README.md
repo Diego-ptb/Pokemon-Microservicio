@@ -272,7 +272,7 @@ Un job omitido no es un error: el pipeline ejecuta solo lo que corresponde segú
 
 | Job omitido | Cuándo | Motivo |
 |---|---|---|
-| 2 · SonarCloud | Push a `develop` | El plan gratuito solo analiza `main` y los PRs. Ese código ya pasó el Quality Gate en su PR. |
+| 2 · SonarCloud | Push a `develop` y PRs hacia `develop` | El plan gratuito de SonarCloud solo analiza `main` y los PRs hacia `main` (lo que exige la pauta). Todo cambio pasa el Quality Gate en el PR `develop` → `main`, antes de llegar a producción. |
 | 2 · SonarCloud | PRs de Dependabot | GitHub no entrega secrets (el token de Sonar) a Dependabot. Igual pasan pruebas, revisión de dependencias y Grype. |
 | 3 · Revisión de dependencias | Push a `develop` / `main` | Compara los cambios de un PR; fuera de un PR no hay con qué comparar. |
 | Publicación de la imagen (job 4) | Pull Requests | En un PR la imagen se construye y escanea, pero no se publica hasta que el cambio se integra. |
