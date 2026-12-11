@@ -1,0 +1,93 @@
+# =====================================================================
+# Istio: red y métricas de los servicios (EFT, IE12)
+#
+#   Gateway          -> punto de entrada único al clúster (como el Nginx de Compose)
+#   VirtualService   -> enrutamiento, timeouts y reintentos automáticos
+#   DestinationRule  -> balanceo de carga y "circuit breaker" (expulsa réplicas que fallan)
+#   PeerAuthentication STRICT -> todo el tráfico entre pods va cifrado con mTLS
+#
+# Las métricas (peticiones, códigos de respuesta, latencia por réplica) las
+# generan los sidecars Envoy y las recolecta Prometheus (addon de Istio).
+# =====================================================================
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: pokemon-gateway
+  namespace: pokemon
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts:
+        - "*"
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: pokemon-app
+  namespace: pokemon
+spec:
+  hosts:
+    - "*"
+  gateways:
+    - pokemon-gateway
+  http:
+    - name: api
+      match:
+        - uri:
+            prefix: /api
+        - uri:
+            prefix: /actuator
+        - uri:
+            prefix: /swagger-ui
+        - uri:
+            prefix: /v3/api-docs
+      route:
+        - destination:
+            host: pokemon-app.pokemon.svc.cluster.local
+            port:
+              number: 80
+      timeout: 10s
+      # Si una réplica falla o no responde, Istio reintenta en otra
+      retries:
+        attempts: 3
+        perTryTimeout: 3s
+        retryOn: connect-failure,refused-stream,unavailable,503
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: pokemon-app
+  namespace: pokemon
+spec:
+  host: pokemon-app.pokemon.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+    loadBalancer:
+      simple: LEAST_REQUEST
+    connectionPool:
+      tcp:
+        maxConnections: 100
+      http:
+        http1MaxPendingRequests: 100
+        maxRequestsPerConnection: 50
+    # Circuit breaker: una réplica con 5 errores 5xx seguidos sale del balanceo por 30 s
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 10s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: pokemon
+spec:
+  mtls:
+    mode: STRICT

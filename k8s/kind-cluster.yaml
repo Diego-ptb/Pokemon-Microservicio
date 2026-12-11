@@ -1,0 +1,21 @@
+# =====================================================================
+# Clúster Kubernetes local para el entorno de PRODUCCIÓN SIMULADA (EFT)
+#
+# kind ("Kubernetes IN Docker") levanta un clúster real de Kubernetes con
+# contenedores Docker como nodos. El pipeline lo crea en el runner de GitHub
+# Actions, despliega ahí la imagen recién construida, ejecuta las pruebas de
+# aceptación y lo destruye al terminar: no tiene costo ni requiere AWS.
+#
+# Uso local:  kind create cluster --name pokemon --config k8s/kind-cluster.yaml
+# =====================================================================
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: pokemon
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.31.2
+  # Dos nodos de trabajo: las réplicas se reparten entre nodos (alta disponibilidad)
+  - role: worker
+    image: kindest/node:v1.31.2
+  - role: worker
+    image: kindest/node:v1.31.2

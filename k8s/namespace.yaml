@@ -1,0 +1,10 @@
+# Espacio de nombres de la aplicación. La etiqueta istio-injection=enabled hace
+# que Istio agregue automáticamente su proxy (sidecar Envoy) a cada pod: así
+# Istio controla la red (mTLS, reintentos, balanceo) y recolecta métricas.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pokemon
+  labels:
+    istio-injection: enabled
+    app.kubernetes.io/part-of: pokemon-service
