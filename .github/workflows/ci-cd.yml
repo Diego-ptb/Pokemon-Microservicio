@@ -7,11 +7,15 @@
 #            ─► 3. Revisión de dependencias (solo PR)
 #                     │  (si cualquiera falla, el pipeline se detiene)
 #                     ▼
-#               4. Imagen Docker: lint + build + escaneo Grype
-#                  + publicación en GHCR con tag del commit
+#               4. Imagen Docker: lint + PRUEBAS DENTRO DEL CONTENEDOR
+#                  + build + escaneo Grype + publicación en GHCR y Docker Hub [EFT]
+#                     ▼
+#               K8s. Producción simulada: Kubernetes (kind) + Istio      [EFT]
+#                  deploy + pruebas de aceptación + métricas de Istio
 #                     ▼
 #               5. Despliegue automático (Docker Compose) + smoke
-#                  develop ─► staging      main ─► production
+#                  develop ─► staging      main ─► production (requiere K8s OK
+#                  + aprobación manual)
 #                     ▼
 #               6. Deploy AWS EC2 + observabilidad CloudWatch      [EP3 IE1/IE3]
 #                  (logs, métricas, alarmas, dashboard y métricas del pipeline)
@@ -64,6 +68,15 @@ jobs:
 
       - name: Políticas de cumplimiento del repositorio
         run: bash scripts/audit-compliance.sh
+
+      # EFT: los manifiestos de Kubernetes se validan contra el esquema oficial
+      # antes de desplegar (los recursos de Istio los valida istioctl en el job K8s)
+      - name: Validar manifiestos de Kubernetes (kubeconform)
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar xz -C "$RUNNER_TEMP" kubeconform
+          "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version 1.31.2 -ignore-missing-schemas \
+            k8s/namespace.yaml k8s/postgres.yaml k8s/app.yaml k8s/istio.yaml
 
   # -------------------------------------------------------------------
   # 1. Compilación y pruebas unitarias con política de cobertura
@@ -164,7 +177,7 @@ jobs:
     if: >-
       github.actor != 'dependabot[bot]' &&
       (
-        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository) ||
         github.ref == 'refs/heads/main'
       )
     steps:
@@ -285,6 +298,17 @@ jobs:
             type=ref,event=pr
             type=raw,value=latest,enable={{is_default_branch}}
 
+      # EFT (IE7): las pruebas unitarias corren DENTRO de un contenedor (etapa
+      # "test" del Dockerfile: mvn verify con JaCoCo >= 80 %). Si fallan, el job
+      # termina aquí y la imagen no se construye, no se escanea ni se publica.
+      - name: Ejecutar pruebas unitarias dentro del contenedor
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: test
+          push: false
+          cache-from: type=gha
+
       - name: Construir imagen (local, para escanear antes de publicar)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -357,6 +381,36 @@ jobs:
           sbom: true
           provenance: mode=max
 
+      # EFT (IE7): la misma imagen (mismo digest, con SBOM y procedencia) se copia
+      # a Docker Hub. Solo llega aquí si pasaron las pruebas (job 1 y contenedor),
+      # SonarCloud, la auditoría y el escaneo de Grype.
+      # Secrets: DOCKERHUB_USERNAME y DOCKERHUB_TOKEN (Access Token, no la contraseña).
+      - name: Publicar imagen en Docker Hub
+        id: dockerhub
+        if: github.event_name != 'pull_request'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          SOURCE: ${{ steps.vars.outputs.image }}@${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::warning::Faltan los secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN: no se publica en Docker Hub"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          DEST="docker.io/${DOCKERHUB_USERNAME,,}/pokemon-service"
+          ARGS=()
+          for tag in $TAGS; do ARGS+=(--tag "${DEST}:${tag##*:}"); done
+          docker buildx imagetools create "${ARGS[@]}" "$SOURCE"
+          echo "image=${DEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Imagen publicada en Docker Hub"
+            echo "https://hub.docker.com/r/${DOCKERHUB_USERNAME,,}/pokemon-service"
+            echo
+            echo "Tags: $(for tag in $TAGS; do printf '%s ' "${tag##*:}"; done)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Resumen de la imagen
         if: github.event_name != 'pull_request'
         env:
@@ -373,6 +427,65 @@ jobs:
             echo "| Commit | \`${GITHUB_SHA}\` |"
             echo "| Tags | $(echo "$TAGS" | sed 's/.*://' | paste -sd ' ' -) |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # -------------------------------------------------------------------
+  # K8s. Producción simulada en Kubernetes + Istio (EFT, IE10 / IE12 / IE13)
+  #    Crea un clúster Kubernetes real con kind (Kubernetes IN Docker) en el
+  #    runner, instala Istio y Prometheus, despliega la imagen recién
+  #    publicada (Deployment + Service + HPA + PDB + Gateway/VirtualService/
+  #    DestinationRule + mTLS) y corre las pruebas de aceptación a través de
+  #    Istio. Production (job 5) solo se habilita si este job pasa.
+  #    El clúster se destruye al final: no tiene costo.
+  # -------------------------------------------------------------------
+  kubernetes:
+    name: K8s · Producción simulada (Kubernetes + Istio)
+    needs: docker
+    if: always() && needs.docker.result == 'success' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read           # descargar la imagen desde GHCR
+    env:
+      KIND_VERSION: v0.25.0
+      ISTIO_VERSION: 1.24.2
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v7
+
+      - name: Instalar kind e Istio
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+          curl -fsSL "https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/istio-${ISTIO_VERSION}-linux-amd64.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP"
+          echo "ISTIO_DIR=$RUNNER_TEMP/istio-${ISTIO_VERSION}" >> "$GITHUB_ENV"
+          kind version
+          kubectl version --client
+          "$RUNNER_TEMP/istio-${ISTIO_VERSION}/bin/istioctl" version --remote=false
+
+      - name: Crear clúster Kubernetes (kind, 3 nodos)
+        run: |
+          kind create cluster --config k8s/kind-cluster.yaml --wait 180s
+          kubectl get nodes -o wide
+
+      - name: Descargar la imagen publicada (GHCR)
+        env:
+          IMAGE_REF: ${{ needs.docker.outputs.image-ref }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$IMAGE_REF"
+
+      - name: Desplegar en Kubernetes + Istio y ejecutar pruebas de aceptación
+        env:
+          IMAGE_REF: ${{ needs.docker.outputs.image-ref }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: bash scripts/k8s-deploy.sh
+
+      - name: Eliminar el clúster
+        if: always()
+        run: kind delete cluster --name pokemon
 
   # -------------------------------------------------------------------
   # 5. Despliegue automático en entorno simulado (Docker Compose)
@@ -395,10 +508,12 @@ jobs:
 
   deploy-production:
     name: 5 · Deploy production
-    needs: docker
+    # EFT: production requiere que la imagen haya pasado las pruebas de
+    # aceptación en Kubernetes + Istio (además de la aprobación manual)
+    needs: [docker, kubernetes]
     # always(): sin esto GitHub salta el deploy cuando un job anterior de la
     # cadena fue omitido (p. ej. SonarCloud en develop), aunque la imagen esté OK
-    if: always() && needs.docker.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: always() && needs.docker.result == 'success' && needs.kubernetes.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       packages: read
